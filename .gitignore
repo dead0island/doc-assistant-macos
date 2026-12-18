@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# 构建产物
+app/build/
+app/*.app/
+app/AppIcon.icns
+app/pylib/
+
+# Python
+__pycache__/
+*.pyc
+
+# 本地生成的映射表 / 候选 / 输出文档（避免误提交真实文档）
+*_映射.md
+*_候选.json
+*_替换后*.docx
+*_还原*.docx
