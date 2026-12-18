@@ -40,6 +40,12 @@ if [[ -d "$PYLIB_SRC" ]]; then
   rm -rf "$APP/Contents/Resources/engine/pylib"
   cp -R "$PYLIB_SRC" "$APP/Contents/Resources/engine/pylib"
 fi
+# 可选：内置独立 Python 运行时（scripts/prepare-python-runtime.sh 生成 app/python-runtime）
+PYRT_SRC="$HERE/python-runtime"
+if [[ -x "$PYRT_SRC/bin/python3" ]]; then
+  rm -rf "$APP/Contents/Resources/python"
+  ditto "$PYRT_SRC" "$APP/Contents/Resources/python"
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

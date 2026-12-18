@@ -6,6 +6,7 @@ app/build/
 app/*.app/
 app/AppIcon.icns
 app/pylib/
+app/python-runtime/
 
 # Python
 __pycache__/

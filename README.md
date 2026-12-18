@@ -21,19 +21,46 @@
 
 ---
 
+## 下载安装（Release）
+
+从 [Releases](../../releases) 下载 `FileHelper-v1.0.0-macOS-arm64.zip`（约 32MB，Apple Silicon，内置独立 Python 3.13 运行时与 lxml，**无需自己安装 Python 或 lxml**）：
+
+1. 解压得到 `文件助手.app`，拖到「应用程序」。
+2. 首次打开若提示「无法验证开发者」（ad-hoc 签名，非 App Store 公证），请**右键点 App → 打开**，或执行：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/文件助手.app
+   ```
+3. 本地模型查漏补缺需要另装 LM Studio + Qwen3-4B 并开启本地服务（见下方环境要求）；不装也能用纯规则识别。
+
 ## 环境要求
 
-- macOS 13 及以上（Apple Silicon 推荐）
-- Xcode 命令行工具（`swiftc`、`sips`、`iconutil`、`codesign`）
-- Python 3.9 及以上 + `lxml`
+- macOS 13 及以上（Apple Silicon 推荐；Release 二进制为 arm64）
+- 自行从源码构建需要：Xcode 命令行工具（`swiftc`、`sips`、`iconutil`、`codesign`）、Python 3.9 及以上 + `lxml`
 - （可选）[LM Studio](https://lmstudio.ai/) 并加载支持 MLX 的 Qwen3-4B（约 3GB 磁盘 / 约 4GB 内存，8GB 统一内存的 Mac 可流畅运行），开启本地服务 `127.0.0.1:1234`；不装模型也能用，只是没有查漏补缺
 
 ## 构建 App
 
+### 方式 A：自包含发布包（推荐用于分发，Release 即由此构建）
+
+```bash
+# 1) 下载独立 Python 3.13 运行时到 app/python-runtime，并安装匹配的 lxml 到 app/pylib
+zsh scripts/prepare-python-runtime.sh
+
+# 2) 编译打包（自动生成图标、ad-hoc 签名；会把 python-runtime 与 pylib 一起打进 App）
+cd app && ./build.sh
+
+# 3) 安装
+ditto "app/文件助手.app" /Applications/文件助手.app
+```
+
+打包后 App 自带 Python，不再依赖用户机器上的 python3 / lxml。
+
+### 方式 B：使用本机 Python（开发调试更快）
+
 ```bash
 # 1) 安装引擎依赖（lxml）
 python3 -m pip install -r engine/requirements.txt
-# 可选：把 lxml 随 App 一起打包（App 启动的 Python 不一定和终端相同）
+# 可选：把 lxml 随 App 一起打包
 python3 -m pip install lxml --target app/pylib
 
 # 2) 编译打包（自动生成图标、ad-hoc 签名）
@@ -43,7 +70,7 @@ cd app && ./build.sh
 ditto "app/文件助手.app" /Applications/文件助手.app
 ```
 
-App 启动引擎时按顺序查找 Python：环境变量 `FILEHELPER_PYTHON` → `/opt/homebrew/bin/python3` → `/usr/local/bin/python3` → `/usr/bin/python3`。若系统自带的 `python3` 没装 `lxml`，建议 `pip install lxml --target app/pylib` 后重新构建（会打进 App 包内），或直接设置 `FILEHELPER_PYTHON` 指向已安装 lxml 的 Python。
+App 启动引擎时按顺序查找 Python：环境变量 `FILEHELPER_PYTHON` → App 内置 `Resources/python/bin/python3` → `/opt/homebrew/bin/python3` → `/usr/local/bin/python3` → `/usr/bin/python3`。用方式 B 且系统 `python3` 没装 `lxml`（或版本与 `app/pylib` 不匹配）时，建议用方式 A，或设置 `FILEHELPER_PYTHON` 指向已安装 lxml 的 Python。
 
 ## 使用
 
@@ -126,10 +153,13 @@ doc-assistant-macos/
 │   ├── batch_replace.py        # 识别 / 替换 / 还原 / 化名生成 引擎（Python）
 │   └── requirements.txt        # lxml
 ├── scripts/
+│   ├── prepare-python-runtime.sh   # 下载独立 Python 运行时 + 安装匹配 lxml（自包含发布用）
 │   └── 双击使用-批量替换.command
 ├── .gitignore
 └── README.md
 ```
+
+构建产物（`app/build/`、`app/*.app/`、`app/AppIcon.icns`、`app/pylib/`、`app/python-runtime/`）均被 `.gitignore` 忽略，不会提交进仓库。
 
 运行数据（历史记录）保存在 `~/Library/Application Support/文件助手/history.json`，仅用于还原时定位映射表。
 

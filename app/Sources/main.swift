@@ -95,9 +95,11 @@ enum Engine {
         resourceDir.appendingPathComponent("engine/pylib").path
     }
 
-    /// 运行引擎的 Python：优先环境变量 FILEHELPER_PYTHON，其次 Homebrew / 系统 python3
+    /// 运行引擎的 Python：优先环境变量 FILEHELPER_PYTHON，其次 App 内置运行时（Resources/python），最后系统 python3
     static var pythonPath: String {
         if let p = ProcessInfo.processInfo.environment["FILEHELPER_PYTHON"], fm.isExecutableFile(atPath: p) { return p }
+        let bundled = resourceDir.appendingPathComponent("python/bin/python3").path
+        if fm.isExecutableFile(atPath: bundled) { return bundled }
         for p in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
         where fm.isExecutableFile(atPath: p) { return p }
         return "/usr/bin/python3"
@@ -109,13 +111,16 @@ enum Engine {
         p.executableURL = URL(fileURLWithPath: pythonPath)
         p.arguments = [enginePath] + args
         var env = ProcessInfo.processInfo.environment
-        for k in ["NODE_OPTIONS", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING",
-                  "PYTHONUTF8", "BASH_ENV", "PYTHONSTARTUP"] {
+        for k in ["NODE_OPTIONS", "PYTHONPATH", "PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING",
+                  "PYTHONUTF8", "PYTHONSTARTUP", "BASH_ENV"] {
             env.removeValue(forKey: k)
         }
         env["PYTHONPATH"] = pylibPath
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONNOUSERSITE"] = "1"
+        // 不往 App 包内写 __pycache__：既避免污染只读安装目录，也防止破坏代码签名封印
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["LANG"] = "en_US.UTF-8"
         env["LC_ALL"] = "en_US.UTF-8"
         p.environment = env
