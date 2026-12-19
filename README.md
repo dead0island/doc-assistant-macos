@@ -24,7 +24,7 @@
 
 ## 下载安装（Release）
 
-从 [Releases](../../releases) 下载 `FileHelper-v1.0.0-macOS-arm64.zip`（约 32MB，Apple Silicon，内置独立 Python 3.13 运行时与 lxml，**无需自己安装 Python 或 lxml**）。带「长期表 / 拼音缩写化名」的构建包请按下方「构建 App」生成，或取后续发布的版本：
+从 [Releases](../../releases) 下载最新的 `FileHelper-v1.1.0-macOS-arm64.zip`（约 33MB，Apple Silicon，内置独立 Python 3.13 运行时、lxml 与离线拼音库，**无需自己安装 Python 或任何依赖**）。该版本已包含「长期表 / 拼音缩写化名」：
 
 1. 解压得到 `文件助手.app`，拖到「应用程序」。
 2. 首次打开若提示「无法验证开发者」（ad-hoc 签名，非 App Store 公证），请**右键点 App → 打开**，或执行：
