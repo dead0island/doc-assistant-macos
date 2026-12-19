@@ -2,7 +2,7 @@
 
 > macOS 原生文档批量替换工具：**本地规则识别 + 本地小模型（Qwen3-4B）查漏补缺**，把文档里的人名、地名、公司、住址、手机号、身份证号、产权证号等批量替换为化名/掩码，生成 Markdown 映射表；替换后可就原文件**按映射表反向还原**。全程本机运行，文档不上传。
 
-这是 [doc-assistant-android](https://github.com/dead0island/doc-assistant-android) 的 macOS 重写版：保留了「规则识别 + 映射表 + 还原」的思路，并加入本地大模型查漏补缺、候选清单勾选、映射表 Markdown 化、docx 元数据清理等能力。
+这是 [doc-assistant-android](https://github.com/dead0island/doc-assistant-android) 的 macOS 重写版：保留了「规则识别 + 映射表 + 还原」的思路，并加入长期表复用、拼音缩写化名、本地大模型查漏补缺、候选清单勾选、映射表 Markdown 化、docx 元数据清理等能力。
 
 ---
 
@@ -10,7 +10,8 @@
 
 - **规则识别（离线、全量、毫秒级）**：人名（角色词锚定 + 名用字白名单 + 全文频次补扫）、公司（后缀回溯）、住址、手机号、身份证号、产权证号。
 - **本地模型查漏补缺（可选）**：从全文均匀抽样若干段交给本地 Qwen3-4B（LM Studio / MLX，OpenAI 兼容接口 `127.0.0.1:1234`），补充规则没覆盖的人名/地名；所有模型结果都会回到原文做**全文核验 + 字符集/长度/跨类型冲突校验**，原文中不存在的词直接丢弃。模型离线时自动退化为纯规则识别。
-- **Markdown 映射表**：一行一项 `原名-改后名字-出现次数`，例如 `王明-王a-13`、`王丹-王b-9`。直接改中间的化名即可自定义；删掉某行或行首加 `#` 表示不替换该项。
+- **长期表（固定项免识别）**：`~/Library/Application Support/文件助手/长期表.md` 存放每份文档都一样的固定替换项（`王明-wm`）；识别时自动沿用这些「原名 → 替换名」，不再对它们做规则/模型识别，只按当次文档重算出现次数。点 App 的「长期表」可直接编辑，也可在候选清单里勾选后点「已勾选写入长期表」。勾选「仅用长期表」则连规则识别和本地模型一起跳过，秒出映射表。
+- **Markdown 映射表**：一行一项 `原名-改后名字-出现次数`，默认化名是**拼音首字母缩写**，例如 `王明-wm-10`；缩写相同时按正文出现顺序追加数字：`王铭-wm1-12`、`王茗-wm2-3`…。直接改中间的化名即可自定义；删掉某行或行首加 `#` 表示不替换该项。
 - **候选清单（App）**：识别后可在界面里逐项勾选/取消、改化名、手动添加漏掉的词（自动生成化名并统计出现次数），也可切到纯文本模式直接编辑映射表。
 - **保留格式的 docx 替换**：同一段落内跨 run 拼接后替换，表格、页眉页脚、脚注都能改；长词优先（`王丹丹` 不会被 `王丹` 抢先匹配），替换结果不会被二次替换；同时清空作者/最后修改者/公司等元数据（`docProps/core.xml`、`docProps/app.xml`）。
 - **按映射表还原**：对替换后的文档做反向替换（化名 → 原名），**保留你对替换后文件做过的任何修改**（手动改写、新增段落、调整格式等），不依赖备份。元数据不会恢复。
@@ -23,7 +24,7 @@
 
 ## 下载安装（Release）
 
-从 [Releases](../../releases) 下载 `FileHelper-v1.0.0-macOS-arm64.zip`（约 32MB，Apple Silicon，内置独立 Python 3.13 运行时与 lxml，**无需自己安装 Python 或 lxml**）：
+从 [Releases](../../releases) 下载 `FileHelper-v1.0.0-macOS-arm64.zip`（约 32MB，Apple Silicon，内置独立 Python 3.13 运行时与 lxml，**无需自己安装 Python 或 lxml**）。带「长期表 / 拼音缩写化名」的构建包请按下方「构建 App」生成，或取后续发布的版本：
 
 1. 解压得到 `文件助手.app`，拖到「应用程序」。
 2. 首次打开若提示「无法验证开发者」（ad-hoc 签名，非 App Store 公证），请**右键点 App → 打开**，或执行：
@@ -35,7 +36,7 @@
 ## 环境要求
 
 - macOS 13 及以上（Apple Silicon 推荐；Release 二进制为 arm64）
-- 自行从源码构建需要：Xcode 命令行工具（`swiftc`、`sips`、`iconutil`、`codesign`）、Python 3.9 及以上 + `lxml`
+- 自行从源码构建需要：Xcode 命令行工具（`swiftc`、`sips`、`iconutil`、`codesign`）、Python 3.9 及以上 + `lxml` + `pypinyin`（拼音缩写化名；没有 pypinyin 时引擎会自动退回内置 GB2312 首字母表，依旧可用）
 - （可选）[LM Studio](https://lmstudio.ai/) 并加载支持 MLX 的 Qwen3-4B（约 3GB 磁盘 / 约 4GB 内存，8GB 统一内存的 Mac 可流畅运行），开启本地服务 `127.0.0.1:1234`；不装模型也能用，只是没有查漏补缺
 
 ## 构建 App
@@ -43,7 +44,7 @@
 ### 方式 A：自包含发布包（推荐用于分发，Release 即由此构建）
 
 ```bash
-# 1) 下载独立 Python 3.13 运行时到 app/python-runtime，并安装匹配的 lxml 到 app/pylib
+# 1) 下载独立 Python 3.13 运行时到 app/python-runtime，并安装匹配的 lxml / pypinyin 到 app/pylib
 zsh scripts/prepare-python-runtime.sh
 
 # 2) 编译打包（自动生成图标、ad-hoc 签名；会把 python-runtime 与 pylib 一起打进 App）
@@ -58,10 +59,10 @@ ditto "app/文件助手.app" /Applications/文件助手.app
 ### 方式 B：使用本机 Python（开发调试更快）
 
 ```bash
-# 1) 安装引擎依赖（lxml）
+# 1) 安装引擎依赖（lxml + pypinyin）
 python3 -m pip install -r engine/requirements.txt
-# 可选：把 lxml 随 App 一起打包
-python3 -m pip install lxml --target app/pylib
+# 可选：把依赖随 App 一起打包
+python3 -m pip install lxml pypinyin --target app/pylib
 
 # 2) 编译打包（自动生成图标、ad-hoc 签名）
 cd app && ./build.sh
@@ -77,16 +78,25 @@ App 启动引擎时按顺序查找 Python：环境变量 `FILEHELPER_PYTHON` →
 ### App（图形界面）
 
 1. 打开 `文件助手.app`，点「添加文档」或把文档/文件夹拖进窗口（支持多选，队列逐个处理）。
-2. 点 **① 识别并生成候选**：规则全量扫描 + 本地模型按设定段数抽样查漏补缺；生成 `文档名_映射.md` 与 `文档名_候选.json`。
-3. 点 **候选/映射**：在候选清单里勾选要替换的项、修改化名、手动添加漏项，或切到「文本编辑」直接改 Markdown。
-4. 点 **② 逐个替换**：输出 `文档名_替换后.docx`（原文件不改动），界面提示命中次数。
-5. 之后可以任意编辑 `_替换后` 文件。需要还原时点 **还原**，会按映射表把化名换回原名，生成 `文档名_还原.docx`，你对替换后文件做的修改都会保留。
+2. （只需做一次）点 **长期表**，把每份文档都一样的固定项按 `原名-替换名` 写进去，例如 `王明-wm`、`某有限公司-yxgs`；保存后每次识别自动沿用，不用再识别。也可在候选清单里点「已勾选写入长期表」批量导入。
+3. 点 **① 识别并生成候选**：长期表固定项 + 规则全量扫描 + 本地模型按设定段数抽样查漏补缺；生成 `文档名_映射.md` 与 `文档名_候选.json`。若文件里的替换项全在长期表里，勾选 **仅用长期表** 可跳过规则与模型，瞬间生成映射表。
+4. 点 **候选/映射**：在候选清单里勾选要替换的项、修改化名、手动添加漏项，或切到「文本编辑」直接改 Markdown。
+5. 点 **② 逐个替换**：输出 `文档名_替换后.docx`（原文件不改动），界面提示命中次数。
+6. 之后可以任意编辑 `_替换后` 文件。需要还原时点 **还原**，会按映射表把化名换回原名，生成 `文档名_还原.docx`，你对替换后文件做的修改都会保留（找不到当次 `_映射.md` 时会退回用长期表还原）。
 
 ### 命令行 / 双击脚本
 
 ```bash
-# 识别并生成映射表（--no-llm 只用规则）
+# 识别并生成映射表（长期表自动沿用；--no-llm 只用规则；--no-longterm 忽略长期表）
 python3 engine/batch_replace.py scan 文档.docx --samples 10
+
+# 只用长期表：跳过规则识别与本地模型，直接生成当次映射表
+python3 engine/batch_replace.py scan 文档.docx --only-longterm
+
+# 查看 / 编辑长期表（也可用 --edit 打开默认编辑器）
+python3 engine/batch_replace.py longterm --path
+python3 engine/batch_replace.py longterm --add '王明-wm' --add '王铭-wm1'
+python3 engine/batch_replace.py longterm --add-from 文档_映射.md --remove 王丹
 
 # 按映射表替换（先 --dry-run 可只统计不改文件）
 python3 engine/batch_replace.py apply 文档.docx 文档_映射.md
@@ -105,15 +115,17 @@ python3 engine/batch_replace.py run 文档.docx
 ```text
 # 原名-改后名字-出现次数（改中间的化名即可自定义；删掉某行或行首加 # 表示不替换）
 # --- 人名 ---
-王丹-王a-6
-张伟-张b-3
+王明-wm-10
+王铭-wm1-12
+张伟-zw-3
 # --- 公司 ---
-北京华远科技有限公司-公司a-2
+北京华远科技有限公司-bjhykj-2
 # --- 手机 ---
 13812345678-138****5678-1
 ```
 
-- 人名/地名：首字 + 字母（`王a`、`王b`…）；公司：`公司a`、`公司b`…；住址保留省市区 + `****`；手机 `138****5678`；身份证前 6 后 4 中间星号；产权证号固定掩码。
+- 人名/地名/公司：默认拼音首字母缩写（`王明 → wm`），缩写相同、已被占用或正文中已出现时按出现顺序追加数字（`wm1`、`wm2`…）；长名称最多取前 8 个字母。住址保留省市区 + `****`；手机 `138****5678`；身份证前 6 后 4 中间星号；产权证号固定掩码。
+- 长期表用同样的行格式（次数可省略）：`王明-wm`；长期表项固定「原名 → 替换名」，不会被重新识别或改写化名；删掉某行/加 `#` 即停用。
 - 出现次数仅作参考与展示；**正向替换和反向还原都不按次数截断**，以当前文档实际内容为准。
 - 还原时只针对映射表中启用（未加 `#`）的行反向替换；化名若同时是正文普通词，还原后会有校验提示。
 
@@ -123,7 +135,8 @@ python3 engine/batch_replace.py run 文档.docx
 flowchart LR
     A[文档 docx/txt/md] --> B[规则识别<br/>人名/公司/住址/手机/身份证/产权证]
     A --> C[本地 Qwen3-4B<br/>抽样查漏补缺]
-    B --> D[候选合并 + 全文核验<br/>长词优先、不重叠计数]
+    L[长期表 长期表.md<br/>固定项免识别] --> D
+    B --> D[候选合并 + 拼音缩写化名<br/>全文核验、长词优先计数]
     C --> D
     D --> E[映射表 _映射.md<br/>+ 候选清单 _候选.json]
     E --> F[替换：跨 run 段落级改写<br/>清空文档元数据]
@@ -150,10 +163,10 @@ doc-assistant-macos/
 │   ├── tools/make_icon.swift   # 用代码绘制 App 图标（1024px PNG，build.sh 再转 icns）
 │   └── build.sh                # 编译 + 打包 + 签名 → 文件助手.app
 ├── engine/
-│   ├── batch_replace.py        # 识别 / 替换 / 还原 / 化名生成 引擎（Python）
-│   └── requirements.txt        # lxml
+│   ├── batch_replace.py        # 识别 / 长期表 / 替换 / 还原 / 拼音缩写化名 引擎（Python）
+│   └── requirements.txt        # lxml、pypinyin
 ├── scripts/
-│   ├── prepare-python-runtime.sh   # 下载独立 Python 运行时 + 安装匹配 lxml（自包含发布用）
+│   ├── prepare-python-runtime.sh   # 下载独立 Python 运行时 + 安装匹配 lxml / pypinyin（自包含发布用）
 │   └── 双击使用-批量替换.command
 ├── .gitignore
 └── README.md
@@ -161,12 +174,12 @@ doc-assistant-macos/
 
 构建产物（`app/build/`、`app/*.app/`、`app/AppIcon.icns`、`app/pylib/`、`app/python-runtime/`）均被 `.gitignore` 忽略，不会提交进仓库。
 
-运行数据（历史记录）保存在 `~/Library/Application Support/文件助手/history.json`，仅用于还原时定位映射表。
+运行数据保存在 `~/Library/Application Support/文件助手/`：`history.json` 用于还原时定位映射表，`长期表.md` 为你自己维护的固定替换项（纯文本，只在本机）。
 
 ## 已知限制
 
 - 仅支持 macOS 13+，仅支持 `.docx` / `.txt` / `.md`。
 - 字段被 Word 拆到不同段落或不同文本框之间时可能匹配不到（同一段落内跨 run 可正常匹配）。
-- 化名由首字 + 字母自动生成，若正文本身也大量出现 `王a` 这类字样，替换/还原前请留意界面提示的冲突警告，或手动改化名。
+- 化名由拼音首字母缩写自动生成，若正文本身也出现同形英文缩写，引擎会自动加数字避开；极端情况仍请留意界面提示的冲突警告，或手动改化名。
 - 替换会清空作者/公司等文档元数据，还原不会恢复这些元数据。
 - 本地模型查漏补缺是抽样进行（默认 10 段 × 1800 字），长文档中未被抽样到的冷门人名可能漏掉，可在映射表末尾手动补一行，或在候选清单里手动添加。

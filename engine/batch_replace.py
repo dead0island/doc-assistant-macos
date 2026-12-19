@@ -3,16 +3,20 @@
 """本地文件助手引擎（人名 / 地名 / 公司 / 手机号等批量替换）
 
 子命令：
-  scan    文档.docx                 规则识别 + 本地模型查漏补缺，生成 文档_映射.md（原名-化名-出现次数）
+  scan    文档.docx                 规则识别 + 本地模型查漏补缺 + 长期表，生成 文档_映射.md
   apply   文档.docx 文档_映射.md     按 md 映射替换，输出 文档_替换后.docx（保留格式）
   restore 文档_替换后.docx          还原：按映射表反向替换（化名 -> 原名），保留你对替换后文件的修改
+  longterm                          查看 / 编辑长期表（每次自动沿用的固定替换项）
   run     文档.docx                 一站式：scan -> 确认 -> apply
 
 说明：
   - 全部在本地完成：模型只访问 127.0.0.1:1234，文档不上传任何服务器。
   - 支持 .docx（保留格式，跨 run / 表格 / 页眉页脚 / 脚注都能替换）与 .txt / .md。
-  - 映射文件是纯文本 Markdown，每行：原名-改后名字-出现次数（例：王明-王a-13）。
+  - 映射文件是纯文本 Markdown，每行：原名-改后名字-出现次数（例：王明-wm-13）。
+    默认化名为拼音首字母缩写，缩写相同时依次加数字（王铭-wm1-12、王茗-wm2-…）。
     改中间的化名即自定义；删掉某行（或行首加 #）= 不替换该项。
+  - 长期表（~/Library/Application Support/文件助手/长期表.md）里的固定项每次识别直接沿用，
+    不用重新识别；--only-longterm 可跳过规则与模型，只按长期表生成当次映射表。
 """
 import argparse
 import csv
@@ -20,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -41,6 +46,12 @@ try:
 except Exception as e:  # pragma: no cover
     sys.stderr.write("缺少 lxml，请先安装：python3 -m pip install lxml\n原始错误：%r\n" % (e,))
     raise
+# 拼音首字母化名：优先用随工具附带的离线 pypinyin；没有时用内置 GB2312 首字母边界表兜底
+try:
+    from pypinyin import lazy_pinyin, Style as _PinyinStyle
+except Exception:  # pragma: no cover
+    lazy_pinyin = None
+    _PinyinStyle = None
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = "{%s}" % W_NS
@@ -57,6 +68,13 @@ HISTORY_FILE = APPDATA / "history.json"
 
 MAP_SUFFIX = "_映射.md"
 MD_HEADER = "# 原名-改后名字-出现次数（改中间的化名即可自定义；删掉某行或行首加 # 表示不替换）"
+MD_NOTE = "# 说明：人名/地名/公司 -> 拼音首字母缩写（冲突时加数字）；手机/身份证/产权证/住址 -> 固定掩码；删掉某行或行首加 # 表示不替换"
+
+# 长期表：每次识别直接沿用的固定替换项，无需重复识别
+LONGTERM_FILE = APPDATA / "长期表.md"
+LONGTERM_SOURCE = "长期表"
+LONGTERM_HEADER = "# 长期表：每行 原名-替换名（可带 -出现次数）；这些固定项每次识别自动沿用，不用重新识别"
+LONGTERM_NOTE = "# 说明：行首加 # 表示停用；本表固定原名与替换名的对应关系，出现次数按当次文档重新统计"
 
 # 常见泛指词 / 明显不该被替换的候选（防止 4B 误抽）
 STOPWORDS = {
@@ -661,45 +679,82 @@ def mask_for_type(typ, value, candidate=None):
     return mask_generic(value)
 
 
-def alias_for_type(typ, orig, avoid_text=""):
+# ----------------------------------------------------------------------------- 拼音首字母缩写
+# GB2312 一级汉字按拼音排序，用各声母的起始码位即可推出首字母（无需外部数据；pypinyin 不可用时的兜底）
+_PINYIN_BOUNDS = (
+    0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE,
+    0xBBF7, 0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA,
+    0xC8BB, 0xC8F6, 0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1, 0xD7FA,
+)
+_PINYIN_LETTERS = "abcdefghjklmnopqrstwxyz"
+_PINYIN_EXCEPT = {
+    "辟": "p", "泊": "p", "长": "z", "匙": "s", "脯": "p", "蛤": "h", "槛": "k",
+    "咯": "g", "傀": "g", "茄": "j", "炔": "g", "伺": "c", "厦": "s", "畜": "c",
+    "吁": "x", "曾": "c", "轧": "y", "辗": "n", "椎": "c",
+}
+
+
+def _gb2312_initial(ch):
+    if ch in _PINYIN_EXCEPT:
+        return _PINYIN_EXCEPT[ch]
+    try:
+        b = ch.encode("gb2312")
+    except Exception:
+        return ""
+    if len(b) != 2:
+        return ""
+    code = (b[0] << 8) | b[1]
+    if not (0xB0A1 <= code <= 0xD7F9):
+        return ""
+    i = bisect_right(_PINYIN_BOUNDS, code) - 1
+    return _PINYIN_LETTERS[i] if 0 <= i < len(_PINYIN_LETTERS) else ""
+
+
+def pinyin_initials(value, max_len=8):
+    """汉字串 -> 拼音首字母缩写（王明->wm、西安市新城区->xasxcq）。非字母数字一律丢弃。"""
+    value = str(value or "")
+    out = ""
+    if lazy_pinyin is not None:
+        try:
+            out = "".join(lazy_pinyin(value, style=_PinyinStyle.FIRST_LETTER)).lower()
+        except Exception:
+            out = ""
+    if not re.sub(r"[^a-z0-9]", "", out):
+        out = "".join(
+            _gb2312_initial(ch) if "\u4e00" <= ch <= "\u9fa5" else ch.lower() for ch in value
+        )
+    out = re.sub(r"[^a-z0-9]", "", out.lower())
+    return out[:max_len]
+
+
+def allocate_alias(base, used, full_text=""):
+    """分配不冲突的化名：base 已占用或已在正文中出现时，依次试 base1、base2、base3…"""
+    base = base or "x"
+    n = 0
+    while True:
+        cand = base if n == 0 else "%s%d" % (base, n)
+        n += 1
+        if cand in used or (full_text and cand in full_text):
+            continue
+        used.add(cand)
+        return cand
+
+
+def alias_for_type(typ, orig, avoid_text="", avoid_aliases=None):
     """为单个候选生成默认化名/掩码（App 手动添加时调用）。"""
     orig = normalize_term(orig)
-    if typ == "name":
-        rest = avoid_text
-        first = orig[0] if orig else "某"
-        idx = 0
-        while True:
-            cand = first + alpha_label(idx)
-            idx += 1
-            if cand in rest or cand == orig:
-                continue
-            return cand
-    if typ == "place":
-        rest = avoid_text
-        first = orig[0] if orig else "某"
-        idx = 0
-        while True:
-            cand = first + alpha_label(idx)
-            idx += 1
-            if cand in rest or cand == orig:
-                continue
-            return cand
-    if typ == "company":
-        rest = avoid_text
-        idx = 0
-        while True:
-            cand = "公司" + alpha_label(idx)
-            idx += 1
-            if cand in rest:
-                continue
-            return cand
+    used = set(x for x in (avoid_aliases or ()) if x)
+    if typ in ("name", "place", "company"):
+        return allocate_alias(pinyin_initials(orig), used, avoid_text)
     return mask_for_type(typ, orig)
 
 
-def make_alias_rows(candidates, full_text):
+def make_alias_rows(candidates, full_text, fixed=None):
     """candidates: [{type, value, count, source?, masked?}] → 映射行（按类型、出现次数降序）。
-    人名/地名/公司：首字（公司为“公司”）+ 字母；手机/身份证/产权证/住址：固定掩码规则。"""
-    assigned = set()
+    人名/地名/公司：拼音首字母缩写，缩写相同/冲突时追加数字（wm、wm1、wm2…）；
+    手机/身份证/产权证/住址：固定掩码规则。fixed 是长期表的 {原名: 替换名}，其化名视为已占用。"""
+    fixed = fixed or {}
+    assigned = set(fixed.values())
     rows = []
 
     def first_pos(t):
@@ -716,32 +771,26 @@ def make_alias_rows(candidates, full_text):
             "来源": c.get("source", ""),
         })
 
-    for typ, mode in (("name", "first"), ("place", "first"), ("company", "company")):
-        group = [c for c in candidates if c["type"] == typ]
-        group.sort(key=lambda c: (-c["count"], first_pos(c["value"]), c["value"]))
-        idx = 0
+    for typ in ("name", "place", "company"):
+        group = [c for c in candidates if c["type"] == typ and c["value"] not in fixed]
+        # 按正文首次出现顺序分配：同一缩写「再出现」时依次加数字（wm、wm1、wm2…）
+        group.sort(key=lambda c: (first_pos(c["value"]), -c["count"], c["value"]))
         for c in group:
-            while True:
-                if mode == "company":
-                    cand = "公司" + alpha_label(idx)
-                else:
-                    cand = c["value"][0] + alpha_label(idx)
-                idx += 1
-                if cand in full_text or cand in assigned or cand == c["value"]:
-                    continue
-                assigned.add(cand)
-                break
-            push(c, cand)
+            push(c, allocate_alias(pinyin_initials(c["value"]), assigned, full_text))
 
     for typ in ("address", "phone", "id", "property", "number"):
-        group = [c for c in candidates if c["type"] == typ]
+        group = [c for c in candidates if c["type"] == typ and c["value"] not in fixed]
         group.sort(key=lambda c: (first_pos(c["value"]), c["value"]))
         for c in group:
-            push(c, mask_for_type(typ, c["value"], c))
+            repl = mask_for_type(typ, c["value"], c)
+            assigned.add(repl)
+            push(c, repl)
 
     for c in candidates:
-        if c["type"] not in TYPE_ORDER:
-            push(c, mask_generic(c["value"]))
+        if c["type"] not in TYPE_ORDER and c["value"] not in fixed:
+            repl = mask_generic(c["value"])
+            assigned.add(repl)
+            push(c, repl)
     return rows
 
 
@@ -971,19 +1020,22 @@ def alpha_label(i: int) -> str:
     return s
 
 
-def write_mapping_md(rows, path):
-    lines = [MD_HEADER]
+def write_mapping_md(rows, path, header=None, note=None):
     has_type = any((r.get("类型") or "").strip() for r in rows)
+    lines = [header if header is not None else MD_HEADER]
+    lines.append(note if note is not None else (MD_NOTE if has_type else None))
+    lines = [x for x in lines if x]
     if has_type:
-        lines.append("# 说明：人名/地名/公司 -> 首字+字母；手机/身份证/产权证/住址 -> 固定掩码；删掉某行或行首加 # 表示不替换")
         order = [TYPE_LABELS[t] for t in TYPE_ORDER]
         labels = [lbl for lbl in order if any((r.get("类型") or "") == lbl for r in rows)]
         for r in rows:
             lbl = (r.get("类型") or "").strip()
             if lbl and lbl not in labels:
                 labels.append(lbl)
+        if any(not (r.get("类型") or "").strip() for r in rows):
+            labels.append("")  # 没有类型的行放到「其它」，避免被分节输出丢掉
         for lbl in labels:
-            lines.append(f"# --- {lbl} ---")
+            lines.append(f"# --- {lbl or '其它'} ---")
             for r in rows:
                 if (r.get("类型") or "").strip() != lbl:
                     continue
@@ -998,6 +1050,13 @@ def write_mapping_md(rows, path):
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_longterm_md(rows, path=None):
+    p = Path(path) if path else LONGTERM_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    write_mapping_md(rows, p, header=LONGTERM_HEADER, note=LONGTERM_NOTE)
+    return p
+
+
 def _row_to_line(r):
     orig = (r.get("原文") or "").strip()
     repl = (r.get("替换为") or "").strip()
@@ -1010,9 +1069,10 @@ def _row_to_line(r):
     return line
 
 
-def load_mapping_md(path):
+def parse_mapping_text(text):
+    """解析 Markdown 映射表文本：每行 原名-改后名字-出现次数。"""
     rows = []
-    for raw in Path(path).read_text(encoding="utf-8-sig").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("//"):
             continue
@@ -1036,6 +1096,10 @@ def load_mapping_md(path):
             continue
         rows.append({"启用": "1", "类型": "", "原文": orig, "替换为": repl, "出现次数": cnt})
     return rows
+
+
+def load_mapping_md(path):
+    return parse_mapping_text(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def load_mapping_rows(path):
@@ -1109,6 +1173,123 @@ def restore_out_path(src, out_arg=""):
     return out
 
 
+# ----------------------------------------------------------------------------- 长期表
+def guess_term_type(t):
+    """给长期表条目推断一个用于分节显示的类型（不影响替换结果）。"""
+    t = (t or "").strip()
+    if PHONE_RE.fullmatch(t):
+        return "手机"
+    compact = re.sub(r"[\s\u3000\-－\u00a0]", "", t)
+    if re.fullmatch(r"(?:\d{17}[\dXx]|\d{15})", compact):
+        return "身份证"
+    if PROPERTY_EXACT_RE.match(t):
+        return "产权证"
+    if ADDRESS_MARKER_RE.search(t) and len(t) >= 4:
+        return "住址"
+    if any(s in t for s in RULE_COMPANY_SUFFIXES):
+        return "公司"
+    if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", t):
+        return "人名"
+    if re.fullmatch(r"[\u4e00-\u9fa5A-Za-z0-9（）()·]{2,12}", t):
+        return "地名"
+    return ""
+
+
+def longterm_file(path=""):
+    return Path(path) if path else LONGTERM_FILE
+
+
+def load_longterm(path=""):
+    """返回 (rows, {原名: 替换名})：长期表只固定对应关系，出现次数按当次文档重算。"""
+    p = longterm_file(path)
+    if not p.exists():
+        return [], {}
+    try:
+        raw = load_rows(p)
+    except Exception as e:
+        eprint(f"[警告] 读取长期表失败：{e!r}")
+        return [], {}
+    rows = []
+    for r in raw:
+        orig = (r.get("原文") or "").strip()
+        repl = (r.get("替换为") or "").strip()
+        if not orig or not repl or orig == repl:
+            continue
+        rows.append({
+            "启用": "1",
+            "类型": (r.get("类型") or "").strip() or guess_term_type(orig),
+            "原文": orig,
+            "替换为": repl,
+            "出现次数": "",
+            "来源": LONGTERM_SOURCE,
+        })
+    mp, warns = enabled_mapping(rows)
+    for w in warns:
+        eprint(f"[注意] 长期表：{w}")
+    return rows, mp
+
+
+def save_longterm(rows=None, path="", remove=()):
+    """合并写入长期表：同名更新替换名；rows 为 [(原名, 替换名)]/dict/行字典列表。"""
+    p = longterm_file(path)
+    _, mp = load_longterm(str(p))
+    merged = dict(mp)
+    if isinstance(rows, dict):
+        incoming = list(rows.items())
+    elif rows and isinstance(rows[0], dict):
+        incoming = [(r.get("原文", ""), r.get("替换为", "")) for r in rows]
+    else:
+        incoming = list(rows or [])
+    for orig, repl in incoming:
+        orig, repl = str(orig).strip(), str(repl).strip()
+        if orig and repl and orig != repl:
+            merged[orig] = repl
+    for o in remove:  # 移除优先于本次导入，避免同时给 --add-from 与 --remove 时又被加回来
+        merged.pop(str(o).strip(), None)
+    out = [{"启用": "1", "类型": guess_term_type(o), "原文": o, "替换为": v,
+            "出现次数": "", "来源": LONGTERM_SOURCE} for o, v in merged.items()]
+    write_longterm_md(out, p)
+    return p, len(out)
+
+
+def cmd_longterm(args):
+    p = longterm_file(args.file)
+    if args.path:
+        print(f"长期表路径：{p}")
+        return
+    if not p.exists():
+        write_longterm_md([], p)
+        print(f"已创建长期表：{p}")
+    additions = []
+    if args.add_from:
+        src = Path(args.add_from)
+        if not src.exists():
+            eprint(f"找不到映射表：{src}")
+            sys.exit(1)
+        additions += [(r["原文"], r["替换为"]) for r in load_rows(src)
+                      if r.get("原文") and r.get("替换为")]
+    if args.add:
+        additions += [(r["原文"], r["替换为"]) for r in parse_mapping_text("\n".join(args.add))
+                      if r.get("原文") and r.get("替换为")]
+    if additions or args.remove:
+        p, n = save_longterm(additions, str(p), remove=args.remove)
+        print(f"长期表已更新：{n} 项（新增/更新 {len(additions)}，移除 {len(args.remove)}）")
+    if args.edit:
+        try:
+            subprocess.Popen(["open", "-t", str(p)])
+            print("已用默认文本编辑器打开长期表。")
+        except Exception as e:
+            eprint(f"[提示] 打开编辑器失败：{e!r}")
+    _, mp = load_longterm(str(p))
+    print(f"长期表：{p}")
+    print(f"共 {len(mp)} 项（每次识别自动沿用，不用重新识别）：")
+    for orig, repl in mp.items():
+        print(f"  {orig}-{repl}")
+    if not mp:
+        print("  （空。可用 --add '王明-wm' 或 --add-from 文档_映射.md 添加；也可在 App 的「长期表」里编辑）")
+    return p
+
+
 # ----------------------------------------------------------------------------- 历史记录
 def load_history():
     if not HISTORY_FILE.exists():
@@ -1163,6 +1344,7 @@ def find_map_path(src: Path, entry, explicit: str = ""):
     for b in dict.fromkeys([base, stem]):
         cands.append(src.parent / f"{b}_映射.md")
         cands.append(src.parent / f"{b}_映射表.md")
+    cands.append(LONGTERM_FILE)  # 最后兜底：只保留长期表也能按固定映射还原
     for c in cands:
         try:
             if c.exists():
@@ -1219,13 +1401,25 @@ def cmd_scan(args):
     if src.suffix.lower() not in (".docx", ".txt", ".md"):
         eprint("目前支持 .docx 与 .txt/.md；老式 .doc 请先用 Word/WPS 另存为 .docx。")
         sys.exit(1)
+    if args.only_longterm and args.no_longterm:
+        eprint("--only-longterm 与 --no-longterm 不能同时用。")
+        sys.exit(1)
+    lt_rows, lt_map = ([], {}) if args.no_longterm else load_longterm(args.longterm)
+
     print(f"[1/4] 读取文档：{src.name}")
     text = extract_text(src)
     n_chars = len(text)
     print(f"      正文约 {n_chars:,} 字符（≈ {n_chars * 0.7:,.0f} tokens 量级）")
+    if lt_map:
+        print(f"      长期表：沿用 {len(lt_map)} 项固定替换（这些项无需重新识别）")
 
-    print("[2/4] 规则识别（人名 / 公司 / 住址 / 手机 / 身份证 / 产权证）")
-    rule_raw = detect_rule_candidates(text)
+    if args.only_longterm:
+        print("[2/4] 仅用长期表：跳过规则识别（固定项无需重新识别）")
+    else:
+        print("[2/4] 规则识别（人名 / 公司 / 住址 / 手机 / 身份证 / 产权证）")
+    rule_raw = [] if args.only_longterm else [
+        c for c in detect_rule_candidates(text) if c["value"] not in lt_map
+    ]
     rule_vals = [c["value"] for c in rule_raw]
     hits = count_terms(text, rule_vals) if rule_vals else Counter()
     items = {}
@@ -1241,7 +1435,9 @@ def cmd_scan(args):
             entry["masked"] = c["masked"]
         items[key] = entry
     rule_count = len(items)
-    if rule_count:
+    if args.only_longterm:
+        pass
+    elif rule_count:
         by_type = Counter(TYPE_LABELS[e["type"]] for e in items.values())
         print("      规则命中：" + "、".join(f"{k} {v}" for k, v in by_type.items()) + f"（共 {rule_count} 项）")
     else:
@@ -1250,7 +1446,9 @@ def cmd_scan(args):
     llm_added = 0
     llm_upgraded = 0
     llm_used = False
-    if args.no_llm:
+    if args.only_longterm:
+        print("[3/4] 仅用长期表：跳过本地模型查漏补缺")
+    elif args.no_llm:
         print("[3/4] 跳过本地模型（--no-llm）：仅使用规则识别结果")
     else:
         llm = LocalLLM(url=args.url, model=args.model)
@@ -1284,7 +1482,7 @@ def cmd_scan(args):
                     if not t or (typ, t) in seen_llm:
                         continue
                     seen_llm.add((typ, t))
-                    if not _llm_term_ok(t, typ, items):
+                    if not _llm_term_ok(t, typ, items) or t in lt_map:
                         continue
                     if any(v == t for (k, v) in items.keys() if k != typ):
                         continue
@@ -1306,27 +1504,32 @@ def cmd_scan(args):
                 items[key] = {"type": typ, "value": t, "count": cnt, "source": "模型"}
                 llm_added += 1
 
-    # 统一用“长词优先、不重叠”口径重算所有候选的出现次数，与替换时的命中口径一致
-    if items:
-        final_hits = count_terms(text, [e["value"] for e in items.values()])
-        for e in items.values():
-            e["count"] = final_hits.get(e["value"], 0)
-        items = {k: v for k, v in items.items() if v["count"] > 0}
+    # 统一用“长词优先、不重叠”口径重算所有候选（含长期表固定项）的出现次数，与替换时的命中口径一致
+    cands = [e for e in items.values() if e["value"] not in lt_map]
+    rows = make_alias_rows(cands, text, fixed=lt_map) if cands else []
+    all_terms = list(lt_map.keys()) + [r["原文"] for r in rows]
+    final_hits = count_terms(text, all_terms) if all_terms else Counter()
 
     print("[4/4] 生成映射表")
-    cands = list(items.values())
-    rows = make_alias_rows(cands, text) if cands else []
+    lt_rows_final = []
+    for r in lt_rows:
+        o = r["原文"]
+        if o in lt_map:
+            lt_rows_final.append({**r, "替换为": lt_map[o], "出现次数": str(final_hits.get(o, 0))})
+    for r in rows:
+        r["出现次数"] = str(final_hits.get(r["原文"], 0))
+    rows = lt_rows_final + rows
     out_dir = Path(args.out_dir) if args.out_dir else src.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     mapping_path = out_dir / f"{src.stem}{MAP_SUFFIX}"
     write_mapping_md(rows, mapping_path)
     json_path = write_candidates_json(rows, mapping_path)
 
-    print(f"      规则识别 {rule_count} 项" + (
+    print(f"      规则识别 {rule_count} 项、长期表沿用 {len(lt_rows_final)} 项" + (
         f"；模型补充 {llm_added} 项、与规则一致 {llm_upgraded} 项（均已在全文核验存在）" if llm_used else "（未使用模型）"
     ) + f"；共生成 {len(rows)} 行映射：")
     for r in rows:
-        print(f"        [{r['类型']}] {r['原文']} -> {r['替换为']}（出现 {r['出现次数']} 次｜{r.get('来源', '')}）")
+        print(f"        [{r['类型'] or '—'}] {r['原文']} -> {r['替换为']}（出现 {r['出现次数']} 次｜{r.get('来源', '')}）")
     terms = [r["原文"] for r in rows]
     overlaps = []
     for x in terms:
@@ -1341,7 +1544,7 @@ def cmd_scan(args):
         print(f"      提示：模型按 {args.samples} 段抽样查漏；长文档可提高抽样段数，漏掉的词可在 md 末尾手动加一行")
     print(f"\n映射表已保存：{mapping_path}")
     print(f"候选清单（供 App 勾选）：{json_path}")
-    print("每行格式：原名-改后名字-出现次数（例：王明-王a-13、13812345678-138****5678-3）")
+    print("每行格式：原名-改后名字-出现次数（例：王明-wm-13、王铭-wm1-12、13812345678-138****5678-3）")
     print("  · 改中间的化名即可自定义；删掉某行（或行首加 #）表示不替换这一项。")
     print(f'\n下一步： batch-replace apply "{src}" "{mapping_path}"')
     return mapping_path
@@ -1522,6 +1725,8 @@ def cmd_restore(args):
         eprint(f"映射表里没有可用于反向替换的条目：{map_path}")
         sys.exit(1)
 
+    if map_path.resolve() == LONGTERM_FILE.resolve():
+        print(f"[提示] 未找到本次的 _映射.md，改用长期表还原：{LONGTERM_FILE}")
     print(f"按映射表反向还原（化名 -> 原名，共 {len(rev)} 项）：{map_path}")
     for k, v in sorted(rev.items(), key=lambda kv: -len(kv[0])):
         print(f"  {k} -> {v}")
@@ -1573,19 +1778,18 @@ def cmd_alias(args):
     if not orig:
         eprint("原名为空")
         sys.exit(1)
-    avoid = args.avoid or ""
-    full = avoid
+    avoid_set = {x.strip() for x in (args.avoid or "").split(",") if x.strip()}
+    full = ""
     cnt = 0
     if args.doc:
         p = Path(args.doc)
         if p.exists():
             try:
-                text = extract_text(p)
-                full = full + "\n" + text
-                cnt = count_terms(text, [orig]).get(orig, 0)
+                full = extract_text(p)
+                cnt = count_terms(full, [orig]).get(orig, 0)
             except Exception as e:
                 eprint(f"[警告] 读取文档失败：{e!r}")
-    repl = alias_for_type(typ, orig, full)
+    repl = alias_for_type(typ, orig, full, avoid_set)
     print(json.dumps({"repl": repl, "count": cnt}, ensure_ascii=False))
 
 
@@ -1618,6 +1822,9 @@ def main():
         p.add_argument("file", help="待处理文档：.docx / .txt / .md")
         p.add_argument("--url", default=DEFAULT_URL, help=f"本地模型 OpenAI 接口地址（默认 {DEFAULT_URL}）")
         p.add_argument("--model", default=DEFAULT_MODEL, help=f"模型名（默认 {DEFAULT_MODEL}）")
+        p.add_argument("--longterm", default="", help="指定长期表路径（默认 ~/Library/Application Support/文件助手/长期表.md）")
+        p.add_argument("--no-longterm", action="store_true", help="本次忽略长期表")
+        p.add_argument("--only-longterm", action="store_true", help="只用长期表：跳过规则识别与本地模型，直接生成映射表")
 
     ps = sub.add_parser("scan", help="规则识别 + 本地模型查漏补缺，生成 映射.md 与 候选.json")
     common(ps)
@@ -1643,6 +1850,14 @@ def main():
     pal.add_argument("--avoid", default="", help="已占用的化名（逗号分隔）")
     pal.add_argument("--doc", default="", help="文档路径（用于避免化名与正文冲突，并统计出现次数）")
 
+    plt = sub.add_parser("longterm", help="查看/编辑长期表：每次识别自动沿用的固定替换项，不用重新识别")
+    plt.add_argument("--file", default="", help="自定义长期表路径")
+    plt.add_argument("--path", action="store_true", help="只打印长期表路径")
+    plt.add_argument("--add", action="append", default=[], help="添加或更新一项，如 '王明-wm'（可重复）")
+    plt.add_argument("--add-from", default="", help="从已有 _映射.md 批量导入启用项")
+    plt.add_argument("--remove", action="append", default=[], help="按原名移除一项（可重复）")
+    plt.add_argument("--edit", action="store_true", help="用默认文本编辑器打开长期表")
+
     pr = sub.add_parser("run", help="一站式：scan -> 确认 -> apply")
     common(pr)
     pr.add_argument("--samples", type=int, default=8)
@@ -1661,6 +1876,8 @@ def main():
         cmd_restore(args)
     elif args.cmd == "alias":
         cmd_alias(args)
+    elif args.cmd == "longterm":
+        cmd_longterm(args)
     elif args.cmd == "run":
         cmd_run(args)
     else:

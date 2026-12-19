@@ -95,6 +95,12 @@ enum Engine {
         resourceDir.appendingPathComponent("engine/pylib").path
     }
 
+    /// 长期表：每次识别自动沿用的固定替换项，与引擎保持一致
+    static var longtermURL: URL {
+        fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/文件助手/长期表.md")
+    }
+
     /// 运行引擎的 Python：优先环境变量 FILEHELPER_PYTHON，其次 App 内置运行时（Resources/python），最后系统 python3
     static var pythonPath: String {
         if let p = ProcessInfo.processInfo.environment["FILEHELPER_PYTHON"], fm.isExecutableFile(atPath: p) { return p }
@@ -154,6 +160,11 @@ final class AppModel: ObservableObject {
     @Published var samples: Int = UserDefaults.standard.object(forKey: "samples") as? Int ?? 10 {
         didSet { UserDefaults.standard.set(samples, forKey: "samples") }
     }
+    @Published var onlyLongterm: Bool = UserDefaults.standard.object(forKey: "onlyLongterm") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(onlyLongterm, forKey: "onlyLongterm") }
+    }
+    @Published var longtermOpen: Bool = false
+    @Published var longtermText: String = ""
     @Published var editorOpen: Bool = false
     @Published var mapText: String = ""
     @Published var editingMapURL: URL? = nil
@@ -304,17 +315,23 @@ final class AppModel: ObservableObject {
     private func runScan(ids: [UUID]) {
         guard !busy, !ids.isEmpty else { return }
         let nSamples = samples
+        let only = onlyLongterm
         let jobs = jobsFor(ids)
         guard !jobs.isEmpty else { return }
         busy = true
         work.async {
             for (idx, job) in jobs.enumerated() {
                 DispatchQueue.main.async {
-                    self.update(job.0) { $0.status = .scanning; $0.message = "正在识别（规则 + 本地模型抽样 \(nSamples) 段）…" }
-                    self.currentTask = "识别 \(idx + 1)/\(jobs.count)：\(job.1.lastPathComponent)"
-                    self.log("── 识别：\(job.1.lastPathComponent)（规则识别 + 本地模型查漏补缺，抽样 \(nSamples) 段）──")
+                    self.update(job.0) {
+                        $0.status = .scanning
+                        $0.message = only ? "正在按长期表生成映射（跳过识别）…" : "正在识别（长期表 + 规则 + 本地模型抽样 \(nSamples) 段）…"
+                    }
+                    self.currentTask = "\(only ? "长期表" : "识别") \(idx + 1)/\(jobs.count)：\(job.1.lastPathComponent)"
+                    self.log("── \(only ? "仅用长期表" : "识别")：\(job.1.lastPathComponent)" + (only ? "（跳过规则识别与本地模型）" : "（长期表 + 规则识别 + 本地模型查漏补缺，抽样 \(nSamples) 段）") + " ──")
                 }
-                let (code, out) = Engine.run(["scan", job.1.path, "--samples", "\(nSamples)"])
+                var argv = ["scan", job.1.path, "--samples", "\(nSamples)"]
+                if only { argv.append("--only-longterm") }
+                let (code, out) = Engine.run(argv)
                 DispatchQueue.main.async {
                     self.log(out)
                     if code == 0 {
@@ -325,7 +342,9 @@ final class AppModel: ObservableObject {
                             $0.status = .ready
                             $0.terms = s.0
                             $0.hits = s.1
-                            $0.message = "候选已生成：\(s.0) 项，共 \(s.1) 次（点『候选/映射』核对、勾选或改化名后再替换）"
+                            $0.message = only
+                                ? "已按长期表生成映射：\(s.0) 项，共 \(s.1) 次（未做识别；点『候选/映射』可核对）"
+                                : "候选已生成：\(s.0) 项，共 \(s.1) 次（长期表项自动沿用；点『候选/映射』核对、勾选或改化名后再替换）"
                         }
                     } else {
                         self.update(job.0) { $0.status = .added; $0.message = "识别失败：\(self.firstError(out))" }
@@ -410,6 +429,62 @@ final class AppModel: ObservableObject {
                 self.busy = false
                 self.currentTask = ""
             }
+        }
+    }
+
+    // ---- 长期表
+    func longtermCount(_ text: String? = nil) -> Int {
+        let s = text ?? (try? String(contentsOf: Engine.longtermURL, encoding: .utf8)) ?? ""
+        var n = 0
+        for raw in s.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            if line.contains("-") { n += 1 }
+        }
+        return n
+    }
+
+    /// 打开长期表编辑器（文件不存在时让引擎创建一份带说明的空表）
+    func openLongterm() {
+        let url = Engine.longtermURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            // 让引擎创建一份带格式说明的空表（--path 只打印路径，不创建）
+            log(Engine.run(["longterm"]).1)
+        }
+        longtermText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        longtermOpen = true
+        log("[长期表] \(url.path)（当前 \(longtermCount(longtermText)) 项；识别时自动沿用，无需重新识别）")
+    }
+
+    func saveLongterm() {
+        let url = Engine.longtermURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try longtermText.write(to: url, atomically: true, encoding: .utf8)
+            longtermOpen = false
+            log("[长期表已保存] \(longtermCount(longtermText)) 项：\(url.lastPathComponent)")
+        } catch {
+            log("[错误] 保存长期表失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 把候选清单里已勾选的项写入长期表（同名更新替换名）
+    func addCheckedToLongterm() {
+        let checked = candidates.filter {
+            $0.enabled && !$0.orig.trimmingCharacters(in: .whitespaces).isEmpty
+                && !$0.repl.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        guard !checked.isEmpty else {
+            log("[提示] 没有勾选的候选可写入长期表")
+            return
+        }
+        var argv = ["longterm"]
+        for c in checked { argv += ["--add", "\(c.orig)-\(c.repl)"] }
+        let (code, out) = Engine.run(argv)
+        log(out)
+        if code == 0 {
+            log("[已写入长期表] \(checked.count) 项，以后识别自动沿用，不用重新识别")
+            longtermText = (try? String(contentsOf: Engine.longtermURL, encoding: .utf8)) ?? longtermText
         }
     }
 
@@ -679,6 +754,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $model.editorOpen) { mapEditorSheet }
+        .sheet(isPresented: $model.longtermOpen) { longtermSheet }
     }
 
     // ---- 顶部标题
@@ -689,7 +765,7 @@ struct ContentView: View {
                 .foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text("文件助手").font(.title2).bold()
-                Text("规则识别（手机/身份证/产权证/住址/公司/人名）+ 本地 Qwen3-4B 查漏补缺 · 全程本机")
+                Text("长期表固定项 + 规则识别 + 本地 Qwen3-4B 查漏补缺 · 化名默认拼音缩写 · 全程本机")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -718,10 +794,22 @@ struct ContentView: View {
                     Label("添加文档", systemImage: "plus.circle.fill")
                 }
                 .disabled(model.busy)
+                Button {
+                    model.openLongterm()
+                } label: {
+                    Label("长期表", systemImage: "pin.circle")
+                }
+                .disabled(model.busy)
+                .help("每次文档都一样的固定替换项：写进长期表后识别时自动沿用，不用重新识别")
                 Text("支持 .docx / .txt / .md，可多选或选文件夹；也可以直接把文档拖进窗口")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Toggle("仅用长期表", isOn: $model.onlyLongterm)
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+                    .disabled(model.busy)
+                    .help("勾选后跳过规则识别与本地模型，只按长期表的固定项生成当次映射表（最快）")
                 Stepper(value: $model.samples, in: 4...16) {
                     Text("模型抽样 \(model.samples) 段").font(.callout)
                 }
@@ -732,7 +820,8 @@ struct ContentView: View {
                 Button {
                     model.scanAll()
                 } label: {
-                    Label("① 识别并生成候选", systemImage: "sparkle.magnifyingglass")
+                    Label(model.onlyLongterm ? "① 仅用长期表生成映射" : "① 识别并生成候选",
+                          systemImage: model.onlyLongterm ? "pin.circle" : "sparkle.magnifyingglass")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.busy || !hasAdded)
@@ -788,7 +877,7 @@ struct ContentView: View {
                     Text("把文档拖到这里，或点左上角「添加文档」")
                         .font(.title3)
                         .foregroundStyle(.secondary)
-                    Text("流程：① 规则识别（手机/身份证/产权证/住址/公司/人名全量扫描）+ 本地模型查漏补缺 → ② 在候选清单里勾选、改化名或手动添加 → ③ 逐个替换（同时清空作者/公司等元数据）→ ④ 需要时按映射表一键还原（保留你对文件的修改）")
+                    Text("流程：① 长期表固定项自动沿用 + 规则识别（手机/身份证/产权证/住址/公司/人名全量扫描）+ 本地模型查漏补缺 → ② 在候选清单里勾选、改化名或手动添加，也可把常用项写进长期表 → ③ 逐个替换（同时清空作者/公司等元数据）→ ④ 需要时按映射表一键还原（保留你对文件的修改）")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -868,7 +957,7 @@ struct ContentView: View {
                     }
                 }
             }
-            Text("勾选要替换的候选；中间的「替换为」可直接改化名/掩码。来源：规则 = 离线规则全量识别；模型 = 本地 Qwen3 查漏补缺（已全文核验真实出现）；手动 = 你自己添加的。取消勾选 = 不替换。")
+            Text("勾选要替换的候选；中间的「替换为」可直接改化名/掩码（默认拼音首字母缩写，缩写相同时加数字：wm、wm1、wm2…）。来源：长期表 = 每次沿用的固定项（不再重新识别）；规则 = 离线规则全量识别；模型 = 本地 Qwen3 查漏补缺；手动 = 你自己添加的。取消勾选 = 不替换。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -880,7 +969,7 @@ struct ContentView: View {
                     .frame(minWidth: 760, minHeight: 400)
                     .padding(4)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35)))
-                Text("每行格式：原名-改后名字-出现次数（例：王明-王a-13、13812345678-138****5678-3）；行首加 # 或删掉某行 = 不替换。")
+                Text("每行格式：原名-改后名字-出现次数（例：王明-wm-13、王铭-wm1-12、13812345678-138****5678-3）；行首加 # 或删掉某行 = 不替换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -900,6 +989,44 @@ struct ContentView: View {
         .frame(minWidth: 860, minHeight: 600)
     }
 
+    // ---- 长期表编辑 sheet
+    var longtermSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "pin.circle.fill").foregroundStyle(Color.accentColor)
+                Text("长期表").font(.headline)
+                Spacer()
+                Text("当前 \(model.longtermCount(model.longtermText)) 项").font(.caption).foregroundStyle(.secondary)
+            }
+            Text("每次文档都一样的固定替换项写在这里，一行一项：原名-替换名（例：王明-wm）。以后识别时自动沿用，无需重新识别；出现次数会按当次文档重新统计。行首加 # 表示停用。也可以在「候选/映射」里勾选后点「写入长期表」。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(Engine.longtermURL.path)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+            TextEditor(text: $model.longtermText)
+                .font(.system(size: 13, design: .monospaced))
+                .frame(minWidth: 720, minHeight: 380)
+                .padding(4)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35)))
+            HStack {
+                Button("在访达显示") { model.reveal(Engine.longtermURL) }
+                    .buttonStyle(.link)
+                Text("勾选主窗口「仅用长期表」可完全跳过识别").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { model.longtermOpen = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存") { model.saveLongterm() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 780, minHeight: 560)
+    }
+
     var enabledCount: Int {
         model.candidates.filter { $0.enabled && !$0.orig.trimmingCharacters(in: .whitespaces).isEmpty && !$0.repl.trimmingCharacters(in: .whitespaces).isEmpty }.count
     }
@@ -914,6 +1041,9 @@ struct ContentView: View {
                     .controlSize(.small)
                 Button("全不选") { for i in model.candidates.indices { model.candidates[i].enabled = false } }
                     .controlSize(.small)
+                Button("已勾选写入长期表") { model.addCheckedToLongterm() }
+                    .controlSize(.small)
+                    .help("把已勾选的「原名-替换名」写入长期表，以后识别自动沿用，不用重新识别")
                 Text("已启用 \(enabledCount) / \(model.candidates.count) 项，预计替换 \(enabledSum) 处")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1010,6 +1140,7 @@ struct ContentView: View {
     }
 
     func sourceColor(_ s: String) -> Color {
+        if s.contains("长期表") { return .purple }
         if s.contains("规则") { return .green }
         if s.contains("模型") { return .blue }
         if s.contains("手动") { return .orange }
