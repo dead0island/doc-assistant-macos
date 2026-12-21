@@ -432,6 +432,40 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 独立还原：直接选一个「替换后」的文件，按映射表反向替换回原名。
+    /// 映射表由引擎自动定位（历史记录 > 同目录 _映射.md > 长期表兜底），不依赖列表里残留的“已替换”状态。
+    func restoreFile(_ url: URL) {
+        guard !busy else { return }
+        busy = true
+        currentTask = "还原：\(url.lastPathComponent)"
+        log("── 还原（按映射表反向替换）：\(url.lastPathComponent) ──")
+        work.async {
+            let (code, out) = Engine.run(["restore", url.path])
+            DispatchQueue.main.async {
+                self.log(out)
+                if code == 0, let p = self.parseValue(out, label: "还原文件") {
+                    let u = URL(fileURLWithPath: p)
+                    let total = self.parseRestoreHits(out)
+                    var item = DocItem(url: url.standardizedFileURL)
+                    item.status = .restored
+                    item.restoredURL = u
+                    item.hits = total
+                    item.message = "已还原 → \(u.lastPathComponent)（按映射表把 \(total) 处化名换回原名，保留了你对文件的修改）"
+                    let std = url.standardizedFileURL.path
+                    if let i = self.items.firstIndex(where: { $0.url.standardizedFileURL.path == std }) {
+                        self.items[i] = item
+                    } else {
+                        self.items.append(item)
+                    }
+                } else {
+                    self.log("还原失败：" + self.firstError(out))
+                }
+                self.busy = false
+                self.currentTask = ""
+            }
+        }
+    }
+
     // ---- 长期表
     func longtermCount(_ text: String? = nil) -> Int {
         let s = text ?? (try? String(contentsOf: Engine.longtermURL, encoding: .utf8)) ?? ""
@@ -835,6 +869,14 @@ struct ContentView: View {
                 .tint(.green)
                 .disabled(model.busy || !hasReady)
 
+                Button {
+                    pickRestoreFile()
+                } label: {
+                    Label("还原文件", systemImage: "arrow.uturn.backward.circle")
+                }
+                .disabled(model.busy)
+                .help("随时把替换后的文档按映射表反向还原回原名；重启 App 后也能用")
+
                 Spacer()
 
                 if model.busy {
@@ -1163,6 +1205,24 @@ struct ContentView: View {
         panel.allowedContentTypes = types
         if panel.runModal() == .OK {
             model.add(panel.urls)
+        }
+    }
+
+    func pickRestoreFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要还原的文件（替换后的文档）"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsOtherFileTypes = false
+        var types: [UTType] = []
+        if let t = UTType(filenameExtension: "docx") { types.append(t) }
+        if let t = UTType(filenameExtension: "md") { types.append(t) }
+        if let t = UTType(filenameExtension: "txt") { types.append(t) }
+        types.append(.plainText)
+        panel.allowedContentTypes = types
+        if panel.runModal() == .OK, let url = panel.url {
+            model.restoreFile(url)
         }
     }
 
