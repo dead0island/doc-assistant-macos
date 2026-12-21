@@ -101,6 +101,12 @@ enum Engine {
             .appendingPathComponent("Library/Application Support/文件助手/长期表.md")
     }
 
+    /// 历史记录：记录每次替换/还原用过的映射表路径，用于还原时定位映射表
+    static var historyURL: URL {
+        fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/文件助手/history.json")
+    }
+
     /// 运行引擎的 Python：优先环境变量 FILEHELPER_PYTHON，其次 App 内置运行时（Resources/python），最后系统 python3
     static var pythonPath: String {
         if let p = ProcessInfo.processInfo.environment["FILEHELPER_PYTHON"], fm.isExecutableFile(atPath: p) { return p }
@@ -165,6 +171,10 @@ final class AppModel: ObservableObject {
     }
     @Published var longtermOpen: Bool = false
     @Published var longtermText: String = ""
+    @Published var restoreOpen: Bool = false
+    @Published var restoreSrc: URL? = nil
+    @Published var restoreMap: URL? = nil        // 手动指定的映射表
+    @Published var restoreAutoMap: URL? = nil    // 按引擎规则推断出的映射表（仅供参考）
     @Published var editorOpen: Bool = false
     @Published var mapText: String = ""
     @Published var editingMapURL: URL? = nil
@@ -407,7 +417,14 @@ final class AppModel: ObservableObject {
     func restoreOne(_ id: UUID) {
         guard !busy, let item = items.first(where: { $0.id == id }), item.status == .replaced else { return }
         let src = item.outputURL ?? item.url
-        let map = item.mapURL
+        // 映射表优先用同名的 _映射.md；找不到就自动推断；仍找不到则打开还原面板让用户手动指定
+        let fm = FileManager.default
+        let guess: URL? = fm.fileExists(atPath: item.mapURL.path) ? item.mapURL : detectMapPath(for: src)
+        guard let map = guess else {
+            log("找不到映射表，已打开还原面板，请手动选择要使用的 _映射.md。")
+            openRestorePanel(for: src)
+            return
+        }
         busy = true
         currentTask = "还原：\(src.lastPathComponent)"
         log("── 还原（按映射表反向替换）：\(src.lastPathComponent) ──")
@@ -418,10 +435,18 @@ final class AppModel: ObservableObject {
                 if code == 0, let p = self.parseValue(out, label: "还原文件") {
                     let u = URL(fileURLWithPath: p)
                     let total = self.parseRestoreHits(out)
-                    self.update(id) {
-                        $0.status = .restored
-                        $0.restoredURL = u
-                        $0.message = "已还原 → \(u.lastPathComponent)（按映射表把 \(total) 处化名换回原名，保留了你对文件的修改）"
+                    if total == 0 {
+                        self.update(id) {
+                            $0.status = .replaced
+                            $0.outputURL = u
+                            $0.message = "未还原任何内容：映射表里的化名在该文档中没出现（可能选错了映射表）。输出文件：\(u.lastPathComponent)"
+                        }
+                    } else {
+                        self.update(id) {
+                            $0.status = .restored
+                            $0.restoredURL = u
+                            $0.message = "已还原 → \(u.lastPathComponent)（按映射表把 \(total) 处化名换回原名，保留了你对文件的修改）"
+                        }
                     }
                 } else {
                     self.update(id) { $0.message = "还原失败：\(self.firstError(out))" }
@@ -433,24 +458,33 @@ final class AppModel: ObservableObject {
     }
 
     /// 独立还原：直接选一个「替换后」的文件，按映射表反向替换回原名。
-    /// 映射表由引擎自动定位（历史记录 > 同目录 _映射.md > 长期表兜底），不依赖列表里残留的“已替换”状态。
-    func restoreFile(_ url: URL) {
+    /// 映射表可手动指定；未指定时由引擎自动定位（历史记录 > 同目录 _映射.md > 长期表兜底）。
+    func restoreFile(_ url: URL, map: URL?) {
         guard !busy else { return }
         busy = true
         currentTask = "还原：\(url.lastPathComponent)"
         log("── 还原（按映射表反向替换）：\(url.lastPathComponent) ──")
+        var argv = ["restore", url.path]
+        if let m = map { argv += ["--map", m.path] }
         work.async {
-            let (code, out) = Engine.run(["restore", url.path])
+            let (code, out) = Engine.run(argv)
             DispatchQueue.main.async {
                 self.log(out)
                 if code == 0, let p = self.parseValue(out, label: "还原文件") {
                     let u = URL(fileURLWithPath: p)
                     let total = self.parseRestoreHits(out)
                     var item = DocItem(url: url.standardizedFileURL)
-                    item.status = .restored
                     item.restoredURL = u
                     item.hits = total
-                    item.message = "已还原 → \(u.lastPathComponent)（按映射表把 \(total) 处化名换回原名，保留了你对文件的修改）"
+                    if total == 0 {
+                        // 0 处还原：通常是映射表与文档不匹配，如实提示并保留“还原”按钮以便换表重来
+                        item.status = .replaced
+                        item.outputURL = u
+                        item.message = "未还原任何内容：所选映射表里的化名在该文档中没出现（可能选错了映射表）。输出文件：\(u.lastPathComponent)"
+                    } else {
+                        item.status = .restored
+                        item.message = "已还原 → \(u.lastPathComponent)（按映射表把 \(total) 处化名换回原名，保留了你对文件的修改）"
+                    }
                     let std = url.standardizedFileURL.path
                     if let i = self.items.firstIndex(where: { $0.url.standardizedFileURL.path == std }) {
                         self.items[i] = item
@@ -462,8 +496,69 @@ final class AppModel: ObservableObject {
                 }
                 self.busy = false
                 self.currentTask = ""
+                self.restoreOpen = false
             }
         }
+    }
+
+    // ---- 还原面板：选择待还原文件 + 手动指定映射表
+    /// 按引擎同样的规则推断映射表：历史记录里的映射表 > 同目录按文件名推断的 _映射.md > 长期表兜底。
+    func detectMapPath(for src: URL) -> URL? {
+        let fm = FileManager.default
+        // 1) 历史记录：优先匹配「替换后文件」，其次匹配原文件，取最新
+        if let data = try? Data(contentsOf: Engine.historyURL),
+           let hist = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
+            let target = src.standardizedFileURL.resolvingSymlinksInPath().path
+            var outMatch: [String: Any]? = nil
+            var srcMatch: [String: Any]? = nil
+            for e in hist {
+                guard (e["type"] as? String ?? "replace") == "replace" else { continue }
+                let outPath = URL(fileURLWithPath: e["output"] as? String ?? "").standardizedFileURL.resolvingSymlinksInPath().path
+                let srcPath = URL(fileURLWithPath: e["source"] as? String ?? "").standardizedFileURL.resolvingSymlinksInPath().path
+                if outPath == target { outMatch = e }
+                else if srcPath == target { srcMatch = e }
+            }
+            if let m = (outMatch ?? srcMatch)?["map"] as? String, fm.fileExists(atPath: m) {
+                return URL(fileURLWithPath: m)
+            }
+        }
+        // 2) 同目录按文件名推断
+        var stem = src.deletingPathExtension().lastPathComponent
+        for suf in ["_还原", "_已还原"] where stem.hasSuffix(suf) {
+            stem = String(stem.dropLast(suf.count))
+            break
+        }
+        let base = stem.replacingOccurrences(of: "_替换后_\\d{6}$", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "_替换后$", with: "", options: .regularExpression)
+        for b in [base, stem] {
+            for suf in ["_映射.md", "_映射表.md"] {
+                let p = src.deletingLastPathComponent().appendingPathComponent(b + suf)
+                if fm.fileExists(atPath: p.path) { return p }
+            }
+        }
+        // 3) 长期表兜底
+        if fm.fileExists(atPath: Engine.longtermURL.path) { return Engine.longtermURL }
+        return nil
+    }
+
+    /// 打开还原面板：待还原文件 + 可手动指定的映射表
+    func openRestorePanel(for src: URL) {
+        restoreSrc = src
+        restoreAutoMap = detectMapPath(for: src)
+        restoreMap = nil          // 默认不指定，由引擎自动定位
+        restoreOpen = true
+    }
+
+    /// 统计映射表里可用的条目数（未加 # 的行）
+    func mapEntryCount(_ url: URL?) -> Int {
+        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
+        var n = 0
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            if line.contains("-") { n += 1 }
+        }
+        return n
     }
 
     // ---- 长期表
@@ -789,6 +884,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $model.editorOpen) { mapEditorSheet }
         .sheet(isPresented: $model.longtermOpen) { longtermSheet }
+        .sheet(isPresented: $model.restoreOpen) { restoreSheet }
     }
 
     // ---- 顶部标题
@@ -875,7 +971,7 @@ struct ContentView: View {
                     Label("还原文件", systemImage: "arrow.uturn.backward.circle")
                 }
                 .disabled(model.busy)
-                .help("随时把替换后的文档按映射表反向还原回原名；重启 App 后也能用")
+                .help("随时把替换后的文档按映射表反向还原回原名；可手动指定映射表，重启 App 后也能用")
 
                 Spacer()
 
@@ -1069,6 +1165,92 @@ struct ContentView: View {
         .frame(minWidth: 780, minHeight: 560)
     }
 
+    // ---- 还原面板 sheet
+    var restoreSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.uturn.backward.circle.fill").foregroundStyle(Color.accentColor)
+                Text("还原文件").font(.headline)
+                Spacer()
+            }
+            Text("按映射表把化名换回原名，保留你对替换后文件的所有修改；生成新的「_还原」文件，原文件不动。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // 待还原文件
+            VStack(alignment: .leading, spacing: 4) {
+                Text("待还原文件").font(.callout.weight(.medium))
+                HStack(spacing: 8) {
+                    Text(model.restoreSrc?.path ?? "—")
+                        .font(.system(size: 12, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer()
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+            }
+
+            // 映射表（可手动指定）
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("映射表").font(.callout.weight(.medium))
+                    if model.restoreMap == nil {
+                        Text("自动定位").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.green.opacity(0.18)))
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("手动指定").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer()
+                    if model.restoreMap != nil {
+                        Button("改回自动") { model.restoreMap = nil }
+                            .controlSize(.small)
+                    }
+                    Button("选择映射表…") { pickRestoreMap() }
+                        .controlSize(.small)
+                }
+                let effMap = model.restoreMap ?? model.restoreAutoMap
+                Text(effMap?.path ?? "未找到映射表（可手动选择一个 .md 映射表）")
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+                if let effMap {
+                    Text("可还原条目 \(model.mapEntryCount(effMap)) 项" + (model.restoreMap == nil ? "（自动定位；引擎会再校验一次）" : ""))
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Text("引擎的兜底顺序：历史记录 → 同目录 _映射.md → 长期表。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+
+            HStack {
+                Text("不指定时按：历史记录 → 同目录 _映射.md → 长期表 依次查找")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { model.restoreOpen = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("开始还原") {
+                    if let src = model.restoreSrc {
+                        model.restoreFile(src, map: model.restoreMap)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy || model.restoreSrc == nil)
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 640, minHeight: 380)
+    }
+
     var enabledCount: Int {
         model.candidates.filter { $0.enabled && !$0.orig.trimmingCharacters(in: .whitespaces).isEmpty && !$0.repl.trimmingCharacters(in: .whitespaces).isEmpty }.count
     }
@@ -1222,7 +1404,25 @@ struct ContentView: View {
         types.append(.plainText)
         panel.allowedContentTypes = types
         if panel.runModal() == .OK, let url = panel.url {
-            model.restoreFile(url)
+            model.openRestorePanel(for: url)
+        }
+    }
+
+    /// 手动选择映射表（Markdown）
+    func pickRestoreMap() {
+        let panel = NSOpenPanel()
+        panel.title = "选择映射表（Markdown）"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsOtherFileTypes = false
+        var types: [UTType] = []
+        if let t = UTType(filenameExtension: "md") { types.append(t) }
+        types.append(.plainText)
+        panel.allowedContentTypes = types
+        panel.directoryURL = model.restoreSrc?.deletingLastPathComponent()
+        if panel.runModal() == .OK, let url = panel.url {
+            model.restoreMap = url
         }
     }
 

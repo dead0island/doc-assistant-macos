@@ -56,8 +56,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>文件助手</string>
     <key>CFBundleDisplayName</key><string>文件助手</string>
     <key>CFBundleIdentifier</key><string>com.bing.filehelper</string>
-    <key>CFBundleVersion</key><string>1.1.1</string>
-    <key>CFBundleShortVersionString</key><string>1.1.1</string>
+    <key>CFBundleVersion</key><string>1.1.2</string>
+    <key>CFBundleShortVersionString</key><string>1.1.2</string>
     <key>CFBundleExecutable</key><string>FileHelper</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
